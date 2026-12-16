@@ -4,22 +4,26 @@ A lightweight, cross-platform dual-pane file manager written in Rust, inspired b
 
 ## Workspace Structure
 
-- `crates/core` (`radimcmd-core`) — Shared cross-platform filesystem engine (directory listing, sorting, marking, safe copy/move with cross-device fallback, rename, mkdir, symlink-safe delete, dual-panel state).
+- `crates/core` (`radimcmd-core`) — Shared cross-platform filesystem engine (directory listing, sorting, marking + recursive folder sizes, drive/mount switcher, safe copy/move with cross-device fallback, rename, mkdir, symlink-safe delete, Text/Hex viewer, UTF-8 Notepad editor buffer, OS clipboard, pure-Rust `.zip`/`.7z`/`.rar` archive engine).
 - `crates/tui` (`radimcmd`) — Norton Commander–style terminal UI built with `ratatui` + `crossterm`.
-- `crates/gui` *(planned Phase 2)* — Total Commander–style native desktop GUI reusing `radimcmd-core`.
+- `crates/gui` (`radimcmd-gui`) — Total Commander–style native desktop GUI built with `eframe` / `egui` (`glow` OpenGL backend) reusing `radimcmd-core`.
 
 ## Building & Running
 
 ```bash
-# Run in development mode
-cargo run
+# Run the terminal UI (TUI)
+cargo run -p radimcmd-tui
+
+# Run the native desktop GUI
+cargo run -p radimcmd-gui
 
 # Or open specific left / right directories
-cargo run -- /path/left /path/right
+cargo run -p radimcmd-gui -- /path/left /path/right
 
-# Build optimized release binary
-cargo build --release
+# Build optimized release binaries (both TUI and GUI)
+cargo build --release --workspace
 ./target/release/radimcmd
+./target/release/radimcmd-gui
 ```
 
 Works on **Linux**, **macOS**, and **Windows** (`cargo build --release`).
