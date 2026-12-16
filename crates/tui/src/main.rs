@@ -29,7 +29,7 @@ fn main() {
                 return;
             }
             "-V" | "--version" => {
-                println!("radimcmd {}", env!("CARGO_PKG_VERSION"));
+                println!("radimcmd-tui {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             _ => {}
@@ -49,13 +49,13 @@ fn main() {
     let mut app = match App::new(left_dir, right_dir) {
         Ok(app) => app,
         Err(err) => {
-            eprintln!("radimcmd: {err}");
+            eprintln!("radimcmd-tui: {err}");
             std::process::exit(1);
         }
     };
 
     if let Err(err) = run_tui(&mut app) {
-        eprintln!("radimcmd error: {err}");
+        eprintln!("radimcmd-tui error: {err}");
         std::process::exit(1);
     }
 }
@@ -195,10 +195,10 @@ fn install_panic_hook() {
 
 fn print_help() {
     println!(
-        "radimcmd {} — lightweight dual-pane file manager\n\
+        "radimcmd-tui {} — lightweight dual-pane file manager\n\
          \n\
          USAGE:\n\
-         \tradimcmd [LEFT_DIR [RIGHT_DIR]]\n\
+         \tradimcmd-tui [LEFT_DIR [RIGHT_DIR]]\n\
          \n\
          SHORTCUTS:\n\
          \tTab               Switch active panel\n\

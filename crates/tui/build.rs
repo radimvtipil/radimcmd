@@ -8,7 +8,7 @@ fn main() {
         }
         res.set_icon("../../assets/radimcmd.ico");
         res.set("ProductName", "radimcmd");
-        res.set("FileDescription", "radimcmd — Dual-Pane TUI File Manager");
+        res.set("FileDescription", "radimcmd-tui — Dual-Pane TUI File Manager");
         res.compile().expect("failed to compile Windows icon resource");
     }
 }

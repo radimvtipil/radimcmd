@@ -6,7 +6,7 @@ license.workspace = true
 description = "Norton Commander-inspired terminal UI for radimcmd"
 
 [[bin]]
-name = "radimcmd"
+name = "radimcmd-tui"
 path = "src/main.rs"
 
 [dependencies]

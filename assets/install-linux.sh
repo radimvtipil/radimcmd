@@ -8,9 +8,9 @@ ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
-cp "$SCRIPT_DIR/radimcmd" "$BIN_DIR/radimcmd"
+cp "$SCRIPT_DIR/radimcmd-tui" "$BIN_DIR/radimcmd-tui"
 cp "$SCRIPT_DIR/radimcmd-gui" "$BIN_DIR/radimcmd-gui"
-chmod +x "$BIN_DIR/radimcmd" "$BIN_DIR/radimcmd-gui"
+chmod +x "$BIN_DIR/radimcmd-tui" "$BIN_DIR/radimcmd-gui"
 
 cp "$SCRIPT_DIR/radimcmd.svg" "$ICON_DIR/radimcmd.svg"
 
