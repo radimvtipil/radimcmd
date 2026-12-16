@@ -1,0 +1,13 @@
+[package]
+name = "radimcmd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform filesystem and dual-panel state engine for radimcmd"
+
+[dependencies]
+arboard.workspace = true
+chrono.workspace = true
+zip.workspace = true
+sevenz-rust2.workspace = true
+unrar-rs.workspace = true

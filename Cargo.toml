@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+radimcmd-core = { path = "crates/core" }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto", "time"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util", "aes256", "ppmd", "deflate"] }
+unrar-rs = { version = "0.16", default-features = false, features = ["crypto-rust"] }
+ratatui = "0.29"
+crossterm = "0.28"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
