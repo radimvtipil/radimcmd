@@ -1,6 +1,14 @@
-# radimcmd
+# <img src="assets/radimcmd.svg" width="32" height="32" align="absmiddle" alt="radimcmd icon" /> radimcmd
 
 A lightweight, cross-platform dual-pane file manager written in Rust, inspired by **Norton Commander** and **Total Commander**.
+
+## Screenshots
+
+### Native Desktop GUI (`radimcmd-gui`)
+![radimcmd GUI screenshot](assets/screenshot-gui.png)
+
+### Terminal UI (`radimcmd`)
+![radimcmd TUI screenshot](assets/screenshot-tui.png)
 
 ## Workspace Structure
 

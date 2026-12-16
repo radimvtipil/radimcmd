@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Color32, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Vec2, ViewportCommand,
+    self, Color32, Frame, Key, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
+    ViewportCommand,
 };
 use radimcmd_core::{
     ArchiveError, CommanderState, DEFAULT_VIEWER_MAX_BYTES, DriveLocation, EntryKind, FilePreview,
@@ -701,7 +701,9 @@ impl GuiApp {
             }
 
             let sort_lbl = format!("Sort: {}", self.commander.active_panel().sort_label());
-            if ui.button(sort_lbl).clicked()
+            if ui
+                .button(RichText::new(sort_lbl).monospace())
+                .clicked()
                 && let Err(err) = self.commander.active_panel_mut().cycle_sort()
             {
                 self.set_status(err.to_string(), StatusKind::Error);
@@ -718,18 +720,14 @@ impl GuiApp {
                 self.open_unpack_modal();
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Help (F1)").clicked() {
-                    self.modal = Some(Modal::Help);
-                }
-                if ui
-                    .button(format!("Theme: {}", self.theme.label()))
-                    .clicked()
-                {
-                    self.theme = self.theme.toggle();
-                    self.theme.apply(ui.ctx());
-                }
-            });
+            ui.separator();
+            if ui.button(self.theme.label()).on_hover_text("Toggle theme").clicked() {
+                self.theme = self.theme.toggle();
+                self.theme.apply(ui.ctx());
+            }
+            if ui.button("Help (F1)").clicked() {
+                self.modal = Some(Modal::Help);
+            }
         });
     }
 
@@ -850,8 +848,13 @@ impl GuiApp {
                 if ui
                     .add_sized(
                         [name_w, 18.0],
-                        egui::Button::new(RichText::new(name_hdr).strong().color(palette.fg_header))
-                            .frame(false),
+                        egui::Button::new(
+                            RichText::new(name_hdr)
+                                .monospace()
+                                .strong()
+                                .color(palette.fg_header),
+                        )
+                        .frame(false),
                     )
                     .clicked()
                 {
@@ -862,8 +865,13 @@ impl GuiApp {
                 if ui
                     .add_sized(
                         [size_w, 18.0],
-                        egui::Button::new(RichText::new(size_hdr).strong().color(palette.fg_header))
-                            .frame(false),
+                        egui::Button::new(
+                            RichText::new(size_hdr)
+                                .monospace()
+                                .strong()
+                                .color(palette.fg_header),
+                        )
+                        .frame(false),
                     )
                     .clicked()
                 {
@@ -881,7 +889,10 @@ impl GuiApp {
                         .add_sized(
                             [date_w, 18.0],
                             egui::Button::new(
-                                RichText::new(mod_hdr).strong().color(palette.fg_header),
+                                RichText::new(mod_hdr)
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.fg_header),
                             )
                             .frame(false),
                         )

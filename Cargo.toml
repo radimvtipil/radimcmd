@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 
@@ -21,6 +21,7 @@ unrar-rs = { version = "0.16", default-features = false, features = ["crypto-rus
 ratatui = "0.29"
 crossterm = "0.28"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "clipboard"] }
+winresource = "0.1"
 
 [profile.release]
 opt-level = "s"

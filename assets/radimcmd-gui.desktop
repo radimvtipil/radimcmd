@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=radimcmd
+GenericName=Dual-Pane File Manager
+Comment=Lightweight dual-pane file manager inspired by Norton Commander and Total Commander
+Exec=radimcmd-gui
+Icon=radimcmd
+Terminal=false
+Categories=System;FileTools;FileManager;
+StartupWMClass=radimcmd

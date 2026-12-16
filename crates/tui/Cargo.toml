@@ -13,3 +13,6 @@ path = "src/main.rs"
 radimcmd-core.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

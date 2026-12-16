@@ -49,11 +49,19 @@ fn main() {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("radimcmd-gui")
+        .with_title("radimcmd")
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([720.0, 440.0]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/radimcmd.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("radimcmd")
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([720.0, 440.0]),
+        viewport,
         ..Default::default()
     };
 
