@@ -146,6 +146,7 @@ pub struct GuiApp {
     left_scroll_y: f32,
     right_scroll_y: f32,
     panel_viewport_h: f32,
+    text_box_focused: bool,
 }
 
 impl GuiApp {
@@ -176,6 +177,7 @@ impl GuiApp {
             left_scroll_y: 0.0,
             right_scroll_y: 0.0,
             panel_viewport_h: 400.0,
+            text_box_focused: false,
         })
     }
 
@@ -600,9 +602,17 @@ impl GuiApp {
         {
             return;
         }
-        if ctx.egui_wants_keyboard_input() {
+        if self.text_box_focused {
             return;
         }
+
+        // Prevent egui's built-in Tab/Arrow focus cycling from jumping onto toolbar/footer buttons.
+        ctx.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
 
         let (
             tab,
@@ -676,6 +686,10 @@ impl GuiApp {
         });
 
         if tab {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+            });
             self.commander.switch_panel();
             self.scroll_active_to_cursor = true;
         }
@@ -894,6 +908,7 @@ impl GuiApp {
         let mut pending_sort_col: Option<SortField> = None;
         let mut pending_filter: Option<String> = None;
         let mut go_parent = false;
+        let mut panel_text_focused = false;
         let mut new_scroll_y = match side {
             PanelSide::Left => self.left_scroll_y,
             PanelSide::Right => self.right_scroll_y,
@@ -954,6 +969,13 @@ impl GuiApp {
                         if path_resp.gained_focus() {
                             self.commander.active = side;
                         }
+                        if path_resp.has_focus() {
+                            panel_text_focused = true;
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                path_resp.surrender_focus();
+                                panel_text_focused = false;
+                            }
+                        }
                         if path_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             pending_nav = Some(PathBuf::from(path_input.trim()));
                         }
@@ -967,6 +989,14 @@ impl GuiApp {
                                 .desired_width(95.0)
                                 .hint_text("filter..."),
                         );
+                        if filter_resp.has_focus() {
+                            panel_text_focused = true;
+                            if ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter))
+                            {
+                                filter_resp.surrender_focus();
+                                panel_text_focused = false;
+                            }
+                        }
                         if filter_resp.changed() {
                             self.commander.active = side;
                             pending_filter = Some(filter_input.clone());
@@ -1264,6 +1294,9 @@ impl GuiApp {
         });
 
         // Apply deferred panel mutations cleanly
+        if panel_text_focused {
+            self.text_box_focused = true;
+        }
         match side {
             PanelSide::Left => self.left_scroll_y = new_scroll_y,
             PanelSide::Right => self.right_scroll_y = new_scroll_y,
@@ -2159,6 +2192,7 @@ impl eframe::App for GuiApp {
             });
 
         // Main dual-pane area (50% Left | 50% Right)
+        self.text_box_focused = false;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(palette.window_bg).inner_margin(Margin::symmetric(6, 4)))
             .show(ui, |ui| {
