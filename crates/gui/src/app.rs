@@ -143,6 +143,9 @@ pub struct GuiApp {
     status: Option<(String, StatusKind)>,
     focus_modal_input: bool,
     scroll_active_to_cursor: bool,
+    left_scroll_y: f32,
+    right_scroll_y: f32,
+    panel_viewport_h: f32,
 }
 
 impl GuiApp {
@@ -170,6 +173,9 @@ impl GuiApp {
             )),
             focus_modal_input: false,
             scroll_active_to_cursor: false,
+            left_scroll_y: 0.0,
+            right_scroll_y: 0.0,
+            panel_viewport_h: 400.0,
         })
     }
 
@@ -681,12 +687,13 @@ impl GuiApp {
             self.commander.active_panel_mut().move_cursor(1);
             self.scroll_active_to_cursor = true;
         }
+        let page_rows = ((self.panel_viewport_h / 24.0) as isize - 1).max(5);
         if pgup {
-            self.commander.active_panel_mut().move_cursor(-15);
+            self.commander.active_panel_mut().move_cursor(-page_rows);
             self.scroll_active_to_cursor = true;
         }
         if pgdn {
-            self.commander.active_panel_mut().move_cursor(15);
+            self.commander.active_panel_mut().move_cursor(page_rows);
             self.scroll_active_to_cursor = true;
         }
         if home {
@@ -887,6 +894,11 @@ impl GuiApp {
         let mut pending_sort_col: Option<SortField> = None;
         let mut pending_filter: Option<String> = None;
         let mut go_parent = false;
+        let mut new_scroll_y = match side {
+            PanelSide::Left => self.left_scroll_y,
+            PanelSide::Right => self.right_scroll_y,
+        };
+        let mut measured_viewport_h = self.panel_viewport_h;
 
         let drives_snapshot = self.drives.clone();
 
@@ -1051,12 +1063,26 @@ impl GuiApp {
             };
 
             let scroll_to_cursor = is_active && self.scroll_active_to_cursor;
+            let stride = row_h + ui.spacing().item_spacing.y;
 
-            ScrollArea::vertical()
+            let mut scroll_area = ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .max_height(list_h)
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, entry_count, |ui, row_range| {
+                .auto_shrink([false, false]);
+
+            if scroll_to_cursor {
+                let cursor_top = panel.cursor as f32 * stride;
+                let cursor_bottom = cursor_top + row_h;
+                let view_h = measured_viewport_h.min(list_h).max(row_h);
+                if cursor_top < new_scroll_y {
+                    scroll_area = scroll_area.vertical_scroll_offset(cursor_top);
+                } else if cursor_bottom > new_scroll_y + view_h {
+                    scroll_area =
+                        scroll_area.vertical_scroll_offset((cursor_bottom - view_h).max(0.0));
+                }
+            }
+
+            let scroll_out = scroll_area.show_rows(ui, row_h, entry_count, |ui, row_range| {
                     for idx in row_range {
                         let entry = &panel.entries[idx];
                         let is_cursor = idx == panel.cursor;
@@ -1066,10 +1092,6 @@ impl GuiApp {
                             Vec2::new(ui.available_width(), row_h),
                             Sense::click(),
                         );
-
-                        if scroll_to_cursor && is_cursor {
-                            resp.scroll_to_me(None);
-                        }
 
                         let bg = if is_cursor && is_active {
                             palette.row_active_bg
@@ -1216,6 +1238,10 @@ impl GuiApp {
                         });
                     }
                 });
+            new_scroll_y = scroll_out.state.clamped_offset().y;
+            if scroll_out.inner_rect.height() > row_h {
+                measured_viewport_h = scroll_out.inner_rect.height();
+            }
 
             // 5. Panel Footer
             ui.separator();
@@ -1238,13 +1264,22 @@ impl GuiApp {
         });
 
         // Apply deferred panel mutations cleanly
+        match side {
+            PanelSide::Left => self.left_scroll_y = new_scroll_y,
+            PanelSide::Right => self.right_scroll_y = new_scroll_y,
+        }
+        self.panel_viewport_h = measured_viewport_h;
+
         if is_active && self.scroll_active_to_cursor {
             self.scroll_active_to_cursor = false;
         }
 
         if go_parent {
             match self.commander.active_panel_mut().go_parent() {
-                Ok(true) => self.sync_path_inputs(),
+                Ok(true) => {
+                    self.sync_path_inputs();
+                    self.scroll_active_to_cursor = true;
+                }
                 Ok(false) => self.open_drive_modal(side),
                 Err(err) => self.set_status(err.to_string(), StatusKind::Error),
             }
@@ -1256,7 +1291,10 @@ impl GuiApp {
                 .active_panel_mut()
                 .navigate_to(target_dir, None)
             {
-                Ok(()) => self.sync_path_inputs(),
+                Ok(()) => {
+                    self.sync_path_inputs();
+                    self.scroll_active_to_cursor = true;
+                }
                 Err(err) => {
                     self.sync_path_inputs();
                     self.set_status(err.to_string(), StatusKind::Error);
