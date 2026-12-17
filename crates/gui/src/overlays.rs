@@ -352,16 +352,45 @@ impl GuiEditor {
     pub fn show(&mut self, ui: &mut egui::Ui, palette: &Palette) -> EditorOutcome {
         let mut outcome = EditorOutcome::Open;
 
-        // Keyboard shortcuts: Ctrl+S save, Esc close
-        let ctrl_s = ui.input(|i| i.modifiers.command && i.key_pressed(Key::S));
-        if ctrl_s {
-            self.save();
-        }
-        if !self.confirm_close && ui.input(|i| i.key_pressed(Key::Escape)) {
-            if self.dirty {
-                self.confirm_close = true;
-            } else {
+        // Handle Unsaved Changes confirmation keys before TextEdit can consume them
+        if self.confirm_close {
+            ui.ctx().memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            let (save_key, discard_key, cancel_key) = ui.ctx().input_mut(|i| {
+                let no_cmd = !i.modifiers.command && !i.modifiers.alt && !i.modifiers.ctrl;
+                let esc = i.consume_key(i.modifiers, Key::Escape);
+                let n = no_cmd && i.consume_key(i.modifiers, Key::N);
+                let enter = no_cmd && i.consume_key(i.modifiers, Key::Enter);
+                let y = no_cmd && i.consume_key(i.modifiers, Key::Y);
+                (enter || y, n, esc)
+            });
+            if cancel_key {
+                self.confirm_close = false;
+            } else if discard_key {
+                self.confirm_close = false;
                 return EditorOutcome::Closed { saved_path: None };
+            } else if save_key && self.save() {
+                self.confirm_close = false;
+                return EditorOutcome::Closed {
+                    saved_path: Some(self.path.clone()),
+                };
+            }
+        } else {
+            // Keyboard shortcuts: Ctrl+S save, Esc close
+            let ctrl_s = ui.input(|i| i.modifiers.command && i.key_pressed(Key::S));
+            if ctrl_s {
+                self.save();
+            }
+            if ui.input_mut(|i| i.consume_key(i.modifiers, Key::Escape)) {
+                if self.dirty {
+                    self.confirm_close = true;
+                } else {
+                    return EditorOutcome::Closed { saved_path: None };
+                }
             }
         }
 
@@ -433,22 +462,24 @@ impl GuiEditor {
         ui.separator();
 
         // Multiline monospace editor with native OS clipboard & undo support
-        ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let avail = ui.available_size();
-                let resp = ui.add_sized(
-                    avail,
-                    TextEdit::multiline(&mut self.text)
-                        .code_editor()
-                        .lock_focus(true)
-                        .desired_width(f32::INFINITY),
-                );
-                if resp.changed() {
-                    self.dirty = self.text != self.original_text;
-                    self.status_msg = None;
-                }
-            });
+        ui.add_enabled_ui(!self.confirm_close, |ui| {
+            ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let avail = ui.available_size();
+                    let resp = ui.add_sized(
+                        avail,
+                        TextEdit::multiline(&mut self.text)
+                            .code_editor()
+                            .lock_focus(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.changed() {
+                        self.dirty = self.text != self.original_text;
+                        self.status_msg = None;
+                    }
+                });
+        });
 
         // Unsaved changes confirmation modal
         if self.confirm_close {
@@ -466,20 +497,23 @@ impl GuiEditor {
                     ui.label(format!("Save changes to '{file_name}' before closing?"));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save & Close").clicked() && self.save() {
+                        if ui.button("Save & Close (Enter / Y)").clicked() && self.save() {
                             self.confirm_close = false;
                             outcome = EditorOutcome::Closed {
                                 saved_path: Some(self.path.clone()),
                             };
                         }
                         if ui
-                            .button(RichText::new("Discard").color(Color32::from_rgb(255, 130, 130)))
+                            .button(
+                                RichText::new("Discard (N)")
+                                    .color(Color32::from_rgb(255, 130, 130)),
+                            )
                             .clicked()
                         {
                             self.confirm_close = false;
                             outcome = EditorOutcome::Closed { saved_path: None };
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("Cancel (Esc)").clicked() {
                             self.confirm_close = false;
                         }
                     });

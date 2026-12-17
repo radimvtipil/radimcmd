@@ -2311,7 +2311,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radimcmd-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "arboard",
  "chrono",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "radimcmd-gui"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "eframe",
  "radimcmd-core",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "radimcmd-tui"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "crossterm",
  "radimcmd-core",

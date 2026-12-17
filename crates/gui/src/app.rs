@@ -1444,7 +1444,14 @@ impl GuiApp {
             return;
         };
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let is_confirm = matches!(
+            modal,
+            Modal::ConfirmDelete { .. }
+                | Modal::ConfirmOverwrite { .. }
+                | Modal::ConfirmRenameOverwrite { .. }
+                | Modal::ConfirmPackOverwrite { .. }
+        );
+        if !is_confirm && ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
 
@@ -1591,7 +1598,7 @@ impl GuiApp {
             }
 
             Modal::ConfirmRenameOverwrite { target, new_name } => {
-                let mut confirm = false;
+                let (mut confirm, mut cancel) = take_confirm_keys(ctx);
                 egui::Window::new("Confirm Rename Overwrite")
                     .collapsible(false)
                     .resizable(false)
@@ -1604,13 +1611,13 @@ impl GuiApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
-                                .button(RichText::new("Overwrite").color(palette.error))
+                                .button(RichText::new("Overwrite (Enter / Y)").color(palette.error))
                                 .clicked()
                             {
                                 confirm = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
+                            if ui.button("Cancel (Esc / N)").clicked() {
+                                cancel = true;
                             }
                         });
                     });
@@ -1627,6 +1634,9 @@ impl GuiApp {
                         }
                         Err(err) => self.set_status(err.to_string(), StatusKind::Error),
                     }
+                } else if cancel {
+                    keep_open = false;
+                    self.set_status("Rename cancelled", StatusKind::Info);
                 }
             }
 
@@ -1690,7 +1700,7 @@ impl GuiApp {
                 dest,
                 conflicts,
             } => {
-                let mut confirm = false;
+                let (mut confirm, mut cancel) = take_confirm_keys(ctx);
                 let sample = conflicts
                     .first()
                     .map(|p| p.display().to_string())
@@ -1711,13 +1721,13 @@ impl GuiApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
-                                .button(RichText::new("Overwrite").color(palette.error))
+                                .button(RichText::new("Overwrite (Enter / Y)").color(palette.error))
                                 .clicked()
                             {
                                 confirm = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
+                            if ui.button("Cancel (Esc / N)").clicked() {
+                                cancel = true;
                             }
                         });
                     });
@@ -1725,11 +1735,14 @@ impl GuiApp {
                 if confirm {
                     keep_open = false;
                     self.execute_transfer(*op, sources, dest, true);
+                } else if cancel {
+                    keep_open = false;
+                    self.set_status("Operation cancelled", StatusKind::Info);
                 }
             }
 
             Modal::ConfirmDelete { targets } => {
-                let mut confirm = false;
+                let (mut confirm, mut cancel) = take_confirm_keys(ctx);
                 egui::Window::new("Confirm Delete (F8)")
                     .collapsible(false)
                     .resizable(false)
@@ -1752,13 +1765,17 @@ impl GuiApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
-                                .button(RichText::new("Delete").strong().color(palette.error))
+                                .button(
+                                    RichText::new("Delete (Enter / Y)")
+                                        .strong()
+                                        .color(palette.error),
+                                )
                                 .clicked()
                             {
                                 confirm = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
+                            if ui.button("Cancel (Esc / N)").clicked() {
+                                cancel = true;
                             }
                         });
                     });
@@ -1766,6 +1783,9 @@ impl GuiApp {
                 if confirm {
                     keep_open = false;
                     self.execute_delete(targets);
+                } else if cancel {
+                    keep_open = false;
+                    self.set_status("Delete cancelled", StatusKind::Info);
                 }
             }
 
@@ -1832,7 +1852,7 @@ impl GuiApp {
                 archive_path,
                 password,
             } => {
-                let mut confirm = false;
+                let (mut confirm, mut cancel) = take_confirm_keys(ctx);
                 egui::Window::new("Confirm Archive Overwrite")
                     .collapsible(false)
                     .resizable(false)
@@ -1845,13 +1865,13 @@ impl GuiApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
-                                .button(RichText::new("Overwrite").color(palette.error))
+                                .button(RichText::new("Overwrite (Enter / Y)").color(palette.error))
                                 .clicked()
                             {
                                 confirm = true;
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
+                            if ui.button("Cancel (Esc / N)").clicked() {
+                                cancel = true;
                             }
                         });
                     });
@@ -1859,6 +1879,9 @@ impl GuiApp {
                 if confirm {
                     keep_open = false;
                     self.execute_pack(sources, archive_path, password.as_deref(), true);
+                } else if cancel {
+                    keep_open = false;
+                    self.set_status("Pack cancelled", StatusKind::Info);
                 }
             }
 
@@ -2020,7 +2043,9 @@ impl GuiApp {
                             }
                         });
                         ui.add_space(8.0);
-                        if ui.button("Close").clicked() {
+                        if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Q))
+                            || ui.button("Close (Esc / Enter)").clicked()
+                        {
                             keep_open = false;
                         }
                     });
@@ -2251,6 +2276,29 @@ fn short_drive_label(loc: &DriveLocation) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| loc.path.display().to_string())
+}
+
+fn take_confirm_keys(ctx: &egui::Context) -> (bool, bool) {
+    // Prevent egui focus cycling from activating the wrong button on Enter.
+    ctx.memory_mut(|m| {
+        m.move_focus(egui::FocusDirection::None);
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+
+    ctx.input_mut(|i| {
+        let no_cmd = !i.modifiers.command && !i.modifiers.alt && !i.modifiers.ctrl;
+        let esc = i.consume_key(i.modifiers, Key::Escape);
+        let n = no_cmd && i.consume_key(i.modifiers, Key::N);
+        let enter = no_cmd && i.consume_key(i.modifiers, Key::Enter);
+        let y = no_cmd && i.consume_key(i.modifiers, Key::Y);
+        if esc || n {
+            (false, true)
+        } else {
+            (enter || y, false)
+        }
+    })
 }
 
 fn replace_archive_ext(raw: &str, fmt: PackFormat) -> String {
