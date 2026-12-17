@@ -82,6 +82,8 @@ fn event_loop(
     app: &mut App,
 ) -> io::Result<()> {
     loop {
+        app.poll_task();
+
         if let Some(path) = app.pending_edit.take() {
             launch_external_editor(terminal, app, &path)?;
         }
@@ -92,7 +94,8 @@ fn event_loop(
             break;
         }
 
-        if event::poll(Duration::from_millis(100))? {
+        let poll_ms = if app.active_task.is_some() { 33 } else { 100 };
+        if event::poll(Duration::from_millis(poll_ms))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     app.handle_key(key);

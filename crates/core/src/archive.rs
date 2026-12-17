@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -21,6 +21,8 @@ use unrar_rs::{RarArchive, RarError};
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::progress::{ProgressReader, ProgressReporter};
 
 /// Archive formats supported for packing (creating archives).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,7 @@ pub enum ArchiveError {
     UnsafePath(String),
     EmptySources,
     AlreadyExists(PathBuf),
+    Cancelled,
     Message(String),
     Io {
         action: &'static str,
@@ -102,6 +105,7 @@ impl fmt::Display for ArchiveError {
             Self::AlreadyExists(p) => {
                 write!(f, "Archive destination already exists: '{}'", p.display())
             }
+            Self::Cancelled => write!(f, "Archive operation cancelled"),
             Self::Message(msg) => write!(f, "{msg}"),
             Self::Io {
                 action,
@@ -166,6 +170,23 @@ pub fn pack_entries(
     password: Option<&str>,
     overwrite: bool,
 ) -> Result<ArchiveSummary, ArchiveError> {
+    pack_entries_with_progress(
+        sources,
+        archive_path,
+        password,
+        overwrite,
+        &ProgressReporter::noop(),
+    )
+}
+
+/// Pack one or more files/directories with live progress reporting and cancellation support.
+pub fn pack_entries_with_progress(
+    sources: &[PathBuf],
+    archive_path: &Path,
+    password: Option<&str>,
+    overwrite: bool,
+    progress: &ProgressReporter,
+) -> Result<ArchiveSummary, ArchiveError> {
     if sources.is_empty() {
         return Err(ArchiveError::EmptySources);
     }
@@ -183,8 +204,8 @@ pub fn pack_entries(
     let pwd = password.map(str::trim).filter(|s| !s.is_empty());
 
     let result = match format {
-        PackFormat::Zip => pack_zip(sources, archive_path, pwd),
-        PackFormat::SevenZ => pack_7z(sources, archive_path, pwd),
+        PackFormat::Zip => pack_zip(sources, archive_path, pwd, progress),
+        PackFormat::SevenZ => pack_7z(sources, archive_path, pwd, progress),
     };
 
     if result.is_err() {
@@ -199,6 +220,16 @@ pub fn unpack_archive(
     archive_path: &Path,
     dest_dir: &Path,
     password: Option<&str>,
+) -> Result<ArchiveSummary, ArchiveError> {
+    unpack_archive_with_progress(archive_path, dest_dir, password, &ProgressReporter::noop())
+}
+
+/// Unpack an archive with live progress reporting and cancellation support.
+pub fn unpack_archive_with_progress(
+    archive_path: &Path,
+    dest_dir: &Path,
+    password: Option<&str>,
+    progress: &ProgressReporter,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let format = detect_unpack_format(archive_path).ok_or_else(|| {
         ArchiveError::UnsupportedFormat(format!(
@@ -216,9 +247,9 @@ pub fn unpack_archive(
     let pwd = password.filter(|s| !s.is_empty());
 
     match format {
-        UnpackFormat::Zip => unpack_zip(archive_path, dest_dir, pwd),
-        UnpackFormat::SevenZ => unpack_7z(archive_path, dest_dir, pwd),
-        UnpackFormat::Rar => unpack_rar(archive_path, dest_dir, pwd),
+        UnpackFormat::Zip => unpack_zip(archive_path, dest_dir, pwd, progress),
+        UnpackFormat::SevenZ => unpack_7z(archive_path, dest_dir, pwd, progress),
+        UnpackFormat::Rar => unpack_rar(archive_path, dest_dir, pwd, progress),
     }
 }
 
@@ -230,6 +261,7 @@ fn pack_zip(
     sources: &[PathBuf],
     archive_path: &Path,
     password: Option<&str>,
+    progress: &ProgressReporter,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let out_file = File::create(archive_path).map_err(|source| ArchiveError::Io {
         action: "create archive",
@@ -244,8 +276,13 @@ fn pack_zip(
 
     let items = collect_pack_items(sources)?;
     let canon_archive = fs::canonicalize(archive_path).ok();
+    let (total_files, total_bytes) = pack_items_totals(&items, canon_archive.as_deref());
+    progress.set_totals(total_files, total_bytes);
 
     for item in items {
+        if progress.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
         // Avoid recursively archiving the output archive itself if packing into same directory.
         if let (Some(ca), Ok(cs)) = (&canon_archive, fs::canonicalize(&item.disk_path))
             && ca == &cs
@@ -264,6 +301,7 @@ fn pack_zip(
                 .map_err(|e| ArchiveError::Message(format!("ZIP write error: {e}")))?;
             summary.dirs += 1;
         } else {
+            progress.set_current_item(item.archive_name.clone());
             let opts = if let Some(pwd) = password {
                 base_opts.with_aes_encryption(AesMode::Aes256, pwd)
             } else {
@@ -272,19 +310,31 @@ fn pack_zip(
             writer
                 .start_file(&item.archive_name, opts)
                 .map_err(|e| ArchiveError::Message(format!("ZIP write error: {e}")))?;
-            let mut src_file = File::open(&item.disk_path).map_err(|source| ArchiveError::Io {
+            let src_file = File::open(&item.disk_path).map_err(|source| ArchiveError::Io {
                 action: "read file",
                 path: item.disk_path.clone(),
                 source,
             })?;
-            let copied = io::copy(&mut src_file, &mut writer).map_err(|source| ArchiveError::Io {
-                action: "write into ZIP",
-                path: item.disk_path.clone(),
-                source,
+            let mut reader = ProgressReader::new(src_file, progress.clone());
+            let copied = io::copy(&mut reader, &mut writer).map_err(|source| {
+                if progress.is_cancelled() {
+                    ArchiveError::Cancelled
+                } else {
+                    ArchiveError::Io {
+                        action: "write into ZIP",
+                        path: item.disk_path.clone(),
+                        source,
+                    }
+                }
             })?;
             summary.files += 1;
             summary.bytes += copied;
+            progress.inc_items();
         }
+    }
+
+    if progress.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
     }
 
     writer
@@ -297,11 +347,24 @@ fn unpack_zip(
     archive_path: &Path,
     dest_dir: &Path,
     password: Option<&str>,
+    progress: &ProgressReporter,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let volumes = discover_numbered_volumes(archive_path, ".zip.");
     let volume_count = volumes.len();
     let reader = MultiVolumeReader::open(&volumes)?;
     let mut archive = ZipArchive::new(reader).map_err(map_zip_error)?;
+
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for idx in 0..archive.len() {
+        if let Ok(meta) = archive.by_index_data(idx)
+            && !meta.is_dir()
+        {
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(meta.size());
+        }
+    }
+    progress.set_totals(total_files, total_bytes);
 
     let mut summary = ArchiveSummary {
         volumes: volume_count,
@@ -309,20 +372,23 @@ fn unpack_zip(
     };
 
     for idx in 0..archive.len() {
-        let mut entry = match password {
+        if progress.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let entry = match password {
             Some(pwd) => archive
                 .by_index_decrypt(idx, pwd.as_bytes())
                 .map_err(map_zip_error)?,
             None => archive.by_index(idx).map_err(map_zip_error)?,
         };
 
-        let rel = entry.enclosed_name().ok_or_else(|| {
-            let raw = entry
-                .name()
-                .map(|s| s.into_owned())
-                .unwrap_or_else(|_| "<invalid name>".to_string());
-            ArchiveError::UnsafePath(raw)
-        })?;
+        let raw_name = entry
+            .name()
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| "<invalid name>".to_string());
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| ArchiveError::UnsafePath(raw_name.clone()))?;
         let out_path = dest_dir.join(rel);
 
         if entry.is_dir() {
@@ -333,6 +399,7 @@ fn unpack_zip(
             })?;
             summary.dirs += 1;
         } else {
+            progress.set_current_item(raw_name);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|source| ArchiveError::Io {
                     action: "create directory",
@@ -345,9 +412,13 @@ fn unpack_zip(
                 path: out_path.clone(),
                 source,
             })?;
-            let copied = io::copy(&mut entry, &mut out_file).map_err(|err| {
-                // AES MAC/auth failures surface as InvalidData IO errors on read end.
-                if password.is_some() && err.kind() == io::ErrorKind::InvalidData {
+            let mut reader = ProgressReader::new(entry, progress.clone());
+            let copied = io::copy(&mut reader, &mut out_file).map_err(|err| {
+                if progress.is_cancelled() {
+                    let _ = fs::remove_file(&out_path);
+                    ArchiveError::Cancelled
+                } else if password.is_some() && err.kind() == io::ErrorKind::InvalidData {
+                    // AES MAC/auth failures surface as InvalidData IO errors on read end.
                     ArchiveError::WrongPassword
                 } else {
                     ArchiveError::Io {
@@ -359,6 +430,7 @@ fn unpack_zip(
             })?;
             summary.files += 1;
             summary.bytes += copied;
+            progress.inc_items();
         }
     }
 
@@ -381,6 +453,7 @@ fn pack_7z(
     sources: &[PathBuf],
     archive_path: &Path,
     password: Option<&str>,
+    progress: &ProgressReporter,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let mut writer = ArchiveWriter::create(archive_path)
         .map_err(|e| ArchiveError::Message(format!("Failed to create 7z archive: {e}")))?;
@@ -394,12 +467,18 @@ fn pack_7z(
 
     let items = collect_pack_items(sources)?;
     let canon_archive = fs::canonicalize(archive_path).ok();
+    let (total_files, total_bytes) = pack_items_totals(&items, canon_archive.as_deref());
+    progress.set_totals(total_files, total_bytes);
+
     let mut summary = ArchiveSummary {
         volumes: 1,
         ..Default::default()
     };
 
     for item in items {
+        if progress.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
         if let (Some(ca), Ok(cs)) = (&canon_archive, fs::canonicalize(&item.disk_path))
             && ca == &cs
         {
@@ -413,18 +492,29 @@ fn pack_7z(
                 .map_err(|e| ArchiveError::Message(format!("7z write error: {e}")))?;
             summary.dirs += 1;
         } else {
+            progress.set_current_item(item.archive_name.clone());
             let file_size = fs::metadata(&item.disk_path).map_or(0, |m| m.len());
             let file = File::open(&item.disk_path).map_err(|source| ArchiveError::Io {
                 action: "read file",
                 path: item.disk_path.clone(),
                 source,
             })?;
-            writer
-                .push_archive_entry(entry, Some(file))
-                .map_err(|e| ArchiveError::Message(format!("7z write error: {e}")))?;
+            let reader = ProgressReader::new(file, progress.clone());
+            writer.push_archive_entry(entry, Some(reader)).map_err(|e| {
+                if progress.is_cancelled() {
+                    ArchiveError::Cancelled
+                } else {
+                    ArchiveError::Message(format!("7z write error: {e}"))
+                }
+            })?;
             summary.files += 1;
             summary.bytes += file_size;
+            progress.inc_items();
         }
+    }
+
+    if progress.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
     }
 
     writer
@@ -437,6 +527,7 @@ fn unpack_7z(
     archive_path: &Path,
     dest_dir: &Path,
     password: Option<&str>,
+    progress: &ProgressReporter,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let volumes = discover_numbered_volumes(archive_path, ".7z.");
     let volume_count = volumes.len();
@@ -445,6 +536,17 @@ fn unpack_7z(
     let pwd = password.map(Password::from).unwrap_or_else(Password::empty);
 
     let mut archive = ArchiveReader::new(reader, pwd).map_err(|e| map_7z_error(e, had_password))?;
+
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in &archive.archive().files {
+        if !entry.is_directory() {
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(entry.size());
+        }
+    }
+    progress.set_totals(total_files, total_bytes);
+
     let mut summary = ArchiveSummary {
         volumes: volume_count,
         ..Default::default()
@@ -453,6 +555,11 @@ fn unpack_7z(
     let mut inner_error: Option<ArchiveError> = None;
 
     let res = archive.for_each_entries(|entry, data| {
+        if progress.is_cancelled() {
+            inner_error = Some(ArchiveError::Cancelled);
+            return Ok(false);
+        }
+
         let out_path = match safe_join(dest_dir, entry.name()) {
             Ok(p) => p,
             Err(err) => {
@@ -472,6 +579,7 @@ fn unpack_7z(
             }
             summary.dirs += 1;
         } else {
+            progress.set_current_item(entry.name().to_string());
             if let Some(parent) = out_path.parent()
                 && let Err(source) = fs::create_dir_all(parent)
             {
@@ -493,21 +601,28 @@ fn unpack_7z(
                     return Ok(false);
                 }
             };
-            match io::copy(data, &mut out_file) {
+            let mut reader = ProgressReader::new(data, progress.clone());
+            match io::copy(&mut reader, &mut out_file) {
                 Ok(copied) => {
                     summary.files += 1;
                     summary.bytes += copied;
+                    progress.inc_items();
                 }
                 Err(source) => {
-                    inner_error = Some(if had_password {
-                        ArchiveError::WrongPassword
+                    if progress.is_cancelled() {
+                        let _ = fs::remove_file(&out_path);
+                        inner_error = Some(ArchiveError::Cancelled);
                     } else {
-                        ArchiveError::Io {
-                            action: "extract file",
-                            path: out_path,
-                            source,
-                        }
-                    });
+                        inner_error = Some(if had_password {
+                            ArchiveError::WrongPassword
+                        } else {
+                            ArchiveError::Io {
+                                action: "extract file",
+                                path: out_path,
+                                source,
+                            }
+                        });
+                    }
                     return Ok(false);
                 }
             }
@@ -556,6 +671,7 @@ fn unpack_rar(
     archive_path: &Path,
     dest_dir: &Path,
     password: Option<&str>,
+    progress: &ProgressReporter,
 ) -> Result<ArchiveSummary, ArchiveError> {
     let volumes = discover_rar_volumes(archive_path);
     let volume_count = volumes.len();
@@ -587,12 +703,23 @@ fn unpack_rar(
         ..Default::default()
     };
 
-    let members: Vec<(String, bool)> = archive
+    let members: Vec<(String, bool, u64)> = archive
         .entries()
-        .map(|m| (m.name.clone(), m.is_directory))
+        .map(|m| (m.name.clone(), m.is_directory, m.unpacked_size.unwrap_or(0)))
         .collect();
 
-    for (idx, (entry_name, is_dir)) in members.into_iter().enumerate() {
+    let total_files = members.iter().filter(|m| !m.1).count();
+    let total_bytes: u64 = members
+        .iter()
+        .filter(|m| !m.1)
+        .fold(0u64, |acc, m| acc.saturating_add(m.2));
+    progress.set_totals(total_files, total_bytes);
+
+    for (idx, (entry_name, is_dir, _)) in members.into_iter().enumerate() {
+        if progress.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+
         let out_path = safe_join(dest_dir, &entry_name)?;
 
         if is_dir {
@@ -604,6 +731,7 @@ fn unpack_rar(
             let _ = archive.by_index(idx).map_err(map_rar_error)?.skip();
             summary.dirs += 1;
         } else {
+            progress.set_current_item(entry_name);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|source| ArchiveError::Io {
                     action: "create directory",
@@ -611,22 +739,77 @@ fn unpack_rar(
                     source,
                 })?;
             }
-            let mut out_file = File::create(&out_path).map_err(|source| ArchiveError::Io {
+            let out_file = File::create(&out_path).map_err(|source| ArchiveError::Io {
                 action: "create extracted file",
                 path: out_path.clone(),
                 source,
             })?;
+            let mut writer = ProgressWriter {
+                inner: out_file,
+                progress: progress.clone(),
+            };
             let copied = archive
                 .by_index(idx)
                 .map_err(map_rar_error)?
-                .copy_to(&mut out_file)
-                .map_err(map_rar_error)?;
+                .copy_to(&mut writer)
+                .map_err(|e| {
+                    if progress.is_cancelled() {
+                        let _ = fs::remove_file(&out_path);
+                        ArchiveError::Cancelled
+                    } else {
+                        map_rar_error(e)
+                    }
+                })?;
             summary.files += 1;
             summary.bytes += copied;
+            progress.inc_items();
         }
     }
 
     Ok(summary)
+}
+
+struct ProgressWriter<W> {
+    inner: W,
+    progress: ProgressReporter,
+}
+
+impl<W: Write> Write for ProgressWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.progress.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "operation cancelled",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.progress.add_bytes(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn pack_items_totals(items: &[PackItem], skip_canonical: Option<&Path>) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for item in items {
+        if item.is_dir {
+            continue;
+        }
+        if let (Some(ca), Ok(cs)) = (skip_canonical, fs::canonicalize(&item.disk_path))
+            && ca == cs
+        {
+            continue;
+        }
+        files += 1;
+        if let Ok(meta) = fs::metadata(&item.disk_path) {
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    (files, bytes)
 }
 
 fn map_rar_error(err: RarError) -> ArchiveError {

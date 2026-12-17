@@ -1,7 +1,9 @@
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+use crate::progress::ProgressReporter;
 
 /// Structured error returned by filesystem operations.
 #[derive(Debug)]
@@ -20,6 +22,7 @@ pub enum FsError {
     },
     DestinationNotDir(PathBuf),
     MissingParent(PathBuf),
+    Cancelled,
 }
 
 impl fmt::Display for FsError {
@@ -53,6 +56,7 @@ impl fmt::Display for FsError {
                 "Destination parent directory does not exist for '{}'",
                 path.display()
             ),
+            Self::Cancelled => write!(f, "Operation cancelled"),
         }
     }
 }
@@ -256,15 +260,31 @@ pub fn copy_entries(
     dest_input: &Path,
     overwrite: bool,
 ) -> Result<TransferSummary, FsError> {
+    copy_entries_with_progress(sources, dest_input, overwrite, &ProgressReporter::noop())
+}
+
+/// Copy one or more files/directories with live byte/item progress and cancellation support.
+pub fn copy_entries_with_progress(
+    sources: &[PathBuf],
+    dest_input: &Path,
+    overwrite: bool,
+    progress: &ProgressReporter,
+) -> Result<TransferSummary, FsError> {
     let pairs = resolve_transfer_targets(sources, dest_input)?;
+    let (total_items, total_bytes) = scan_sources_totals(sources, progress)?;
+    progress.set_totals(total_items, total_bytes);
+
     let mut summary = TransferSummary::default();
 
     for (src, dst) in pairs {
+        if progress.is_cancelled() {
+            return Err(FsError::Cancelled);
+        }
         validate_transfer_pair(&src, &dst)?;
         if path_exists_including_symlink(&dst) && !overwrite {
             return Err(FsError::AlreadyExists(dst));
         }
-        let copied = copy_path_recursive(&src, &dst, overwrite)?;
+        let copied = copy_path_recursive(&src, &dst, overwrite, progress)?;
         summary.items_processed += 1;
         summary.bytes_copied += copied;
     }
@@ -281,10 +301,26 @@ pub fn move_entries(
     dest_input: &Path,
     overwrite: bool,
 ) -> Result<TransferSummary, FsError> {
+    move_entries_with_progress(sources, dest_input, overwrite, &ProgressReporter::noop())
+}
+
+/// Move one or more files/directories with live progress and cancellation support.
+pub fn move_entries_with_progress(
+    sources: &[PathBuf],
+    dest_input: &Path,
+    overwrite: bool,
+    progress: &ProgressReporter,
+) -> Result<TransferSummary, FsError> {
     let pairs = resolve_transfer_targets(sources, dest_input)?;
+    let (total_items, total_bytes) = scan_sources_totals(sources, progress)?;
+    progress.set_totals(total_items, total_bytes);
+
     let mut summary = TransferSummary::default();
 
     for (src, dst) in pairs {
+        if progress.is_cancelled() {
+            return Err(FsError::Cancelled);
+        }
         validate_transfer_pair(&src, &dst)?;
         if path_exists_including_symlink(&dst) {
             if !overwrite {
@@ -293,12 +329,21 @@ pub fn move_entries(
             remove_path(&dst)?;
         }
 
+        let name = display_file_name(&src);
+        progress.set_current_item(name);
+
         match fs::rename(&src, &dst) {
             Ok(()) => {
+                // Fast atomic rename — mark its items/bytes completed immediately.
+                let (item_cnt, item_bytes) = count_single_source(&src_or_dst_meta(&dst));
+                for _ in 0..item_cnt.max(1) {
+                    progress.inc_items();
+                }
+                progress.add_bytes(item_bytes);
                 summary.items_processed += 1;
             }
             Err(err) if is_cross_device_error(&err) => {
-                let bytes = copy_path_recursive(&src, &dst, overwrite)?;
+                let bytes = copy_path_recursive(&src, &dst, overwrite, progress)?;
                 remove_path(&src)?;
                 summary.items_processed += 1;
                 summary.bytes_copied += bytes;
@@ -320,9 +365,23 @@ pub fn move_entries(
 ///
 /// Symlinks are unlinked directly without deleting their target contents.
 pub fn delete_entries(targets: &[PathBuf]) -> Result<usize, FsError> {
+    delete_entries_with_progress(targets, &ProgressReporter::noop())
+}
+
+/// Permanently delete files/directories with live item progress and cancellation support.
+pub fn delete_entries_with_progress(
+    targets: &[PathBuf],
+    progress: &ProgressReporter,
+) -> Result<usize, FsError> {
+    progress.set_totals(targets.len(), 0);
     let mut deleted = 0usize;
     for target in targets {
+        if progress.is_cancelled() {
+            return Err(FsError::Cancelled);
+        }
+        progress.set_current_item(display_file_name(target));
         remove_path(target)?;
+        progress.inc_items();
         deleted += 1;
     }
     Ok(deleted)
@@ -417,7 +476,16 @@ fn validate_transfer_pair(src: &Path, dst: &Path) -> Result<(), FsError> {
     Ok(())
 }
 
-fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, FsError> {
+fn copy_path_recursive(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    progress: &ProgressReporter,
+) -> Result<u64, FsError> {
+    if progress.is_cancelled() {
+        return Err(FsError::Cancelled);
+    }
+
     let meta = fs::symlink_metadata(src).map_err(|source| FsError::Io {
         action: "read metadata for",
         path: src.to_path_buf(),
@@ -426,6 +494,7 @@ fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, F
     let ft = meta.file_type();
 
     if ft.is_symlink() {
+        progress.set_current_item(display_file_name(src));
         if path_exists_including_symlink(dst) {
             if !overwrite {
                 return Err(FsError::AlreadyExists(dst.to_path_buf()));
@@ -433,6 +502,7 @@ fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, F
             remove_path(dst)?;
         }
         copy_symlink(src, dst)?;
+        progress.inc_items();
         return Ok(0);
     }
 
@@ -469,6 +539,9 @@ fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, F
             source,
         })?;
         for entry in entries {
+            if progress.is_cancelled() {
+                return Err(FsError::Cancelled);
+            }
             let entry = entry.map_err(|source| FsError::Io {
                 action: "iterate directory",
                 path: src.to_path_buf(),
@@ -476,7 +549,7 @@ fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, F
             })?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            total_bytes += copy_path_recursive(&child_src, &child_dst, overwrite)?;
+            total_bytes += copy_path_recursive(&child_src, &child_dst, overwrite, progress)?;
         }
         return Ok(total_bytes);
     }
@@ -495,11 +568,130 @@ fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<u64, F
         }
     }
 
-    fs::copy(src, dst).map_err(|source| FsError::Io {
-        action: "copy",
+    progress.set_current_item(display_file_name(src));
+    let copied = copy_file_chunked(src, dst, &meta, progress)?;
+    progress.inc_items();
+    Ok(copied)
+}
+
+fn copy_file_chunked(
+    src: &Path,
+    dst: &Path,
+    src_meta: &fs::Metadata,
+    progress: &ProgressReporter,
+) -> Result<u64, FsError> {
+    const CHUNK_SIZE: usize = 128 * 1024;
+    let mut reader = File::open(src).map_err(|source| FsError::Io {
+        action: "open",
         path: src.to_path_buf(),
         source,
-    })
+    })?;
+    let mut writer = File::create(dst).map_err(|source| FsError::Io {
+        action: "create",
+        path: dst.to_path_buf(),
+        source,
+    })?;
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut copied = 0u64;
+
+    loop {
+        if progress.is_cancelled() {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(FsError::Cancelled);
+        }
+        let n = reader.read(&mut buf).map_err(|source| FsError::Io {
+            action: "read",
+            path: src.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|source| FsError::Io {
+            action: "write",
+            path: dst.to_path_buf(),
+            source,
+        })?;
+        copied += n as u64;
+        progress.add_bytes(n as u64);
+    }
+
+    let _ = fs::set_permissions(dst, src_meta.permissions());
+    Ok(copied)
+}
+
+fn scan_sources_totals(
+    sources: &[PathBuf],
+    progress: &ProgressReporter,
+) -> Result<(usize, u64), FsError> {
+    let mut total_items = 0usize;
+    let mut total_bytes = 0u64;
+    let mut stack: Vec<PathBuf> = sources.to_vec();
+
+    while let Some(path) = stack.pop() {
+        if progress.is_cancelled() {
+            return Err(FsError::Cancelled);
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            total_items += 1;
+        } else if ft.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if ft.is_file() {
+            total_items += 1;
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+
+    Ok((total_items, total_bytes))
+}
+
+fn src_or_dst_meta(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn count_single_source(path: &Path) -> (usize, u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (1, 0);
+    };
+    if meta.file_type().is_dir() {
+        let mut items = 0usize;
+        let mut bytes = 0u64;
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if let Ok(m) = fs::symlink_metadata(&p) {
+                        if m.file_type().is_dir() {
+                            stack.push(p);
+                        } else if m.file_type().is_file() {
+                            items += 1;
+                            bytes = bytes.saturating_add(m.len());
+                        }
+                    }
+                }
+            }
+        }
+        (items.max(1), bytes)
+    } else {
+        (1, meta.len())
+    }
+}
+
+fn display_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn copy_symlink(src: &Path, dst: &Path) -> Result<(), FsError> {
@@ -735,5 +927,36 @@ mod tests {
         delete_entries(std::slice::from_ref(&link)).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(real_dir.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn copy_with_progress_reports_bytes_and_honors_cancel() {
+        let root = TestDir::new("progress_copy");
+        let src = root.path().join("big.bin");
+        let dst = root.path().join("out");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(&src, vec![42u8; 300 * 1024]).unwrap();
+
+        let reporter = ProgressReporter::new("Copying");
+        let summary = copy_entries_with_progress(
+            std::slice::from_ref(&src),
+            &dst,
+            false,
+            &reporter,
+        )
+        .unwrap();
+        assert_eq!(summary.bytes_copied, 300 * 1024);
+        let snap = reporter.snapshot();
+        assert_eq!(snap.bytes_done, 300 * 1024);
+        assert_eq!(snap.bytes_total, 300 * 1024);
+        assert_eq!(snap.items_done, 1);
+
+        // Pre-cancelled reporter aborts cleanly with FsError::Cancelled
+        let cancelled = ProgressReporter::new("Copying");
+        cancelled.request_cancel();
+        assert!(matches!(
+            copy_entries_with_progress(std::slice::from_ref(&src), &dst, true, &cancelled),
+            Err(FsError::Cancelled)
+        ));
     }
 }

@@ -1,5 +1,6 @@
 use radimcmd_core::{
-    DriveLocation, EntryKind, PanelSide, PanelState, TextPos, ViewMode, format_size,
+    DriveLocation, EntryKind, PanelSide, PanelState, ProgressSnapshot, TextPos, ViewMode,
+    format_size,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -85,9 +86,143 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_status_or_filter_bar(frame, chunks[2], app);
     render_fkey_bar(frame, chunks[3]);
 
-    if let Some(dialog) = &app.dialog {
+    if let Some(task) = &app.active_task {
+        render_progress_dialog(frame, area, &task.snapshot());
+    } else if let Some(dialog) = &app.dialog {
         render_dialog(frame, area, dialog);
     }
+}
+
+fn render_progress_dialog(frame: &mut Frame, area: Rect, snap: &ProgressSnapshot) {
+    let popup = centered_rect(area, 68.min(area.width.saturating_sub(4)), 10);
+    frame.render_widget(Clear, popup);
+
+    let title = format!(" {} ", snap.title);
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::Black)
+                .bg(BG_DIALOG)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Black).bg(BG_DIALOG))
+        .style(Style::default().bg(BG_DIALOG).fg(Color::Black));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(1), // Current item
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Progress bar
+            Constraint::Length(1), // Stats (bytes / items / speed)
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Cancel hint
+        ])
+        .split(inner);
+
+    let item_label = if snap.current_item.is_empty() {
+        "Preparing...".to_string()
+    } else {
+        snap.current_item.clone()
+    };
+    frame.render_widget(
+        Paragraph::new(truncate_right(&item_label, rows[0].width as usize))
+            .style(Style::default().fg(Color::Black).bg(BG_DIALOG)),
+        rows[0],
+    );
+
+    // Classic Norton Commander block progress bar
+    let bar_width = (rows[2].width as usize).saturating_sub(7).max(6);
+    let (bar_str, pct_label) = if let Some(frac) = snap.fraction() {
+        let filled = ((frac * bar_width as f32).round() as usize).min(bar_width);
+        let empty = bar_width.saturating_sub(filled);
+        let pct = (frac * 100.0).round() as usize;
+        (
+            format!("{}{}", "█".repeat(filled), "░".repeat(empty)),
+            format!(" {pct:>3}%"),
+        )
+    } else {
+        // Animated bouncing indicator when total size isn't known upfront
+        let pulse = (bar_width / 4).max(3);
+        let span = bar_width.saturating_sub(pulse).max(1);
+        let tick = (snap.started_at.elapsed().as_millis() / 80) as usize;
+        let cycle = tick % (span * 2);
+        let pos = if cycle < span {
+            cycle
+        } else {
+            span * 2 - cycle
+        };
+        let left = "░".repeat(pos);
+        let mid = "█".repeat(pulse.min(bar_width.saturating_sub(pos)));
+        let right = "░".repeat(bar_width.saturating_sub(pos + mid.chars().count()));
+        (format!("{left}{mid}{right}"), "  ...".to_string())
+    };
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(bar_str, Style::default().fg(BG_INPUT).bg(BG_DIALOG)),
+            Span::styled(
+                pct_label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(BG_DIALOG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        rows[2],
+    );
+
+    let mut stats_parts = Vec::new();
+    if snap.bytes_total > 0 {
+        stats_parts.push(format!(
+            "{} / {}",
+            format_size(snap.bytes_done),
+            format_size(snap.bytes_total)
+        ));
+    } else if snap.bytes_done > 0 {
+        stats_parts.push(format_size(snap.bytes_done));
+    }
+    if snap.items_total > 0 {
+        stats_parts.push(format!("{} / {} items", snap.items_done, snap.items_total));
+    }
+    let speed = snap.bytes_per_sec();
+    if speed > 0 {
+        stats_parts.push(format!("{}/s", format_size(speed)));
+    }
+    let stats_line = stats_parts.join("   |   ");
+    frame.render_widget(
+        Paragraph::new(truncate_right(&stats_line, rows[3].width as usize))
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::Rgb(40, 50, 70)).bg(BG_DIALOG)),
+        rows[3],
+    );
+
+    let hint = if snap.cancelling {
+        " Cancelling... "
+    } else {
+        " [Esc] Cancel "
+    };
+    frame.render_widget(
+        Paragraph::new(hint)
+            .alignment(Alignment::Center)
+            .style(
+                Style::default()
+                    .fg(if snap.cancelling {
+                        BG_DANGER_DIALOG
+                    } else {
+                        Color::Black
+                    })
+                    .bg(BG_DIALOG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        rows[5],
+    );
 }
 
 fn render_viewer(frame: &mut Frame, area: Rect, viewer: &mut ViewerState) {

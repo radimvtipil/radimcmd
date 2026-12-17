@@ -3,11 +3,12 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use radimcmd_core::{
-    AppClipboard, ArchiveError, CommanderState, DEFAULT_VIEWER_MAX_BYTES, DriveLocation,
-    FilePreview, FsError, PackFormat, PanelSide, TextDocument, copy_entries, create_dir,
-    default_archive_path, delete_entries, detect_unpack_format, find_transfer_conflicts,
-    format_size, home_dir, list_drives, move_entries, pack_entries, rename_entry,
-    resolve_new_file_path, unpack_archive,
+    AppClipboard, ArchiveError, ArchiveSummary, BgTask, CommanderState, DEFAULT_VIEWER_MAX_BYTES,
+    DriveLocation, FilePreview, FsError, PackFormat, PanelSide, TextDocument, TransferSummary,
+    copy_entries_with_progress, create_dir, default_archive_path, delete_entries_with_progress,
+    detect_unpack_format, find_transfer_conflicts, format_size, home_dir, list_drives,
+    move_entries_with_progress, pack_entries_with_progress, rename_entry, resolve_new_file_path,
+    unpack_archive_with_progress,
 };
 use ratatui::layout::Rect;
 
@@ -216,12 +217,36 @@ struct LastClick {
     at: Instant,
 }
 
+pub enum TaskOutcome {
+    Transfer {
+        op: TransferOp,
+        dest: PathBuf,
+        result: Result<TransferSummary, FsError>,
+    },
+    Delete {
+        result: Result<usize, FsError>,
+    },
+    Pack {
+        sources: Vec<PathBuf>,
+        archive_path: PathBuf,
+        password: Option<String>,
+        overwrite: bool,
+        result: Result<ArchiveSummary, ArchiveError>,
+    },
+    Unpack {
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        result: Result<ArchiveSummary, ArchiveError>,
+    },
+}
+
 pub struct App {
     pub commander: CommanderState,
     pub clipboard: AppClipboard,
     pub viewer: Option<ViewerState>,
     pub editor: Option<EditorState>,
     pub dialog: Option<Dialog>,
+    pub active_task: Option<BgTask<TaskOutcome>>,
     pub filter_input: Option<InputBox>,
     pub pending_edit: Option<PathBuf>,
     pub status: Option<StatusMessage>,
@@ -241,6 +266,7 @@ impl App {
             viewer: None,
             editor: None,
             dialog: None,
+            active_task: None,
             filter_input: None,
             pending_edit: None,
             status: Some(StatusMessage {
@@ -254,6 +280,148 @@ impl App {
             geometry: LayoutGeometry::default(),
             last_click: None,
         })
+    }
+
+    pub fn poll_task(&mut self) -> bool {
+        let Some(outcome) = self.active_task.as_ref().and_then(BgTask::try_finish) else {
+            return false;
+        };
+        self.active_task = None;
+
+        match outcome {
+            TaskOutcome::Transfer { op, dest, result } => match result {
+                Ok(summary) => {
+                    self.commander.active_panel_mut().clear_marks();
+                    let _ = self.commander.refresh_both(None);
+                    let bytes_note = if summary.bytes_copied > 0 {
+                        format!(" ({})", format_size(summary.bytes_copied))
+                    } else {
+                        String::new()
+                    };
+                    self.set_status(
+                        format!(
+                            "{} {} item(s){bytes_note} -> {}",
+                            op.past_tense(),
+                            summary.items_processed,
+                            dest.display()
+                        ),
+                        StatusKind::Success,
+                    );
+                }
+                Err(FsError::Cancelled) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status(format!("{} cancelled", op.verb()), StatusKind::Info);
+                }
+                Err(err) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+            TaskOutcome::Delete { result } => match result {
+                Ok(count) => {
+                    self.commander.active_panel_mut().clear_marks();
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status(format!("Deleted {count} item(s)"), StatusKind::Success);
+                }
+                Err(FsError::Cancelled) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status("Delete cancelled", StatusKind::Info);
+                }
+                Err(err) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+            TaskOutcome::Pack {
+                sources,
+                archive_path,
+                password,
+                overwrite,
+                result,
+            } => match result {
+                Ok(summary) => {
+                    self.commander.active_panel_mut().clear_marks();
+                    let _ = self.commander.refresh_both(None);
+                    let enc = if password.as_deref().is_some_and(|p| !p.is_empty()) {
+                        " [AES-256]"
+                    } else {
+                        ""
+                    };
+                    self.set_status(
+                        format!(
+                            "Packed {} file(s){enc} ({}) -> {}",
+                            summary.files,
+                            format_size(summary.bytes),
+                            archive_path.display()
+                        ),
+                        StatusKind::Success,
+                    );
+                }
+                Err(ArchiveError::AlreadyExists(_)) if !overwrite => {
+                    self.dialog = Some(Dialog::ConfirmPackOverwrite {
+                        sources,
+                        archive_path,
+                        password,
+                    });
+                }
+                Err(ArchiveError::Cancelled) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status("Pack cancelled", StatusKind::Info);
+                }
+                Err(err) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+            TaskOutcome::Unpack {
+                archive_path,
+                dest_dir,
+                result,
+            } => match result {
+                Ok(summary) => {
+                    let _ = self.commander.refresh_both(None);
+                    let vol_note = if summary.volumes > 1 {
+                        format!(" from {} volumes", summary.volumes)
+                    } else {
+                        String::new()
+                    };
+                    self.set_status(
+                        format!(
+                            "Unpacked {} file(s){vol_note} ({}) -> {}",
+                            summary.files,
+                            format_size(summary.bytes),
+                            dest_dir.display()
+                        ),
+                        StatusKind::Success,
+                    );
+                }
+                Err(ArchiveError::PasswordRequired) => {
+                    self.dialog = Some(Dialog::UnpackPassword {
+                        archive_path,
+                        dest_dir,
+                        password_input: InputBox::new(""),
+                        wrong_password: false,
+                    });
+                }
+                Err(ArchiveError::WrongPassword) => {
+                    self.dialog = Some(Dialog::UnpackPassword {
+                        archive_path,
+                        dest_dir,
+                        password_input: InputBox::new(""),
+                        wrong_password: true,
+                    });
+                }
+                Err(ArchiveError::Cancelled) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status("Unpack cancelled", StatusKind::Info);
+                }
+                Err(err) => {
+                    let _ = self.commander.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+        }
+        true
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -270,6 +438,15 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if let Some(task) = &self.active_task {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                task.cancel();
+            }
+            return;
+        }
+
         if let Some(mut editor) = self.editor.take() {
             match editor.handle_key(key, &mut self.clipboard) {
                 EditorAction::Continue => {
@@ -486,6 +663,9 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.active_task.is_some() {
+            return;
+        }
         if let Some(editor) = &mut self.editor {
             editor.handle_mouse(mouse);
             return;
@@ -1078,49 +1258,32 @@ impl App {
         dest: &Path,
         overwrite: bool,
     ) {
-        let result = match op {
-            TransferOp::Copy => copy_entries(sources, dest, overwrite),
-            TransferOp::Move => move_entries(sources, dest, overwrite),
-        };
-
-        match result {
-            Ok(summary) => {
-                self.commander.active_panel_mut().clear_marks();
-                let _ = self.commander.refresh_both(None);
-                let bytes_note = if summary.bytes_copied > 0 {
-                    format!(" ({})", format_size(summary.bytes_copied))
-                } else {
-                    String::new()
-                };
-                self.set_status(
-                    format!(
-                        "{} {} item(s){bytes_note} -> {}",
-                        op.past_tense(),
-                        summary.items_processed,
-                        dest.display()
-                    ),
-                    StatusKind::Success,
-                );
+        let sources_owned = sources.to_vec();
+        let dest_owned = dest.to_path_buf();
+        let title = format!("{}ing...", op.verb().trim_end_matches('e'));
+        self.active_task = Some(BgTask::spawn(title, move |progress| {
+            let result = match op {
+                TransferOp::Copy => {
+                    copy_entries_with_progress(&sources_owned, &dest_owned, overwrite, &progress)
+                }
+                TransferOp::Move => {
+                    move_entries_with_progress(&sources_owned, &dest_owned, overwrite, &progress)
+                }
+            };
+            TaskOutcome::Transfer {
+                op,
+                dest: dest_owned,
+                result,
             }
-            Err(err) => {
-                let _ = self.commander.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        }));
     }
 
     fn execute_delete(&mut self, targets: &[PathBuf]) {
-        match delete_entries(targets) {
-            Ok(count) => {
-                self.commander.active_panel_mut().clear_marks();
-                let _ = self.commander.refresh_both(None);
-                self.set_status(format!("Deleted {count} item(s)"), StatusKind::Success);
-            }
-            Err(err) => {
-                let _ = self.commander.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        let targets_owned = targets.to_vec();
+        self.active_task = Some(BgTask::spawn("Deleting...", move |progress| {
+            let result = delete_entries_with_progress(&targets_owned, &progress);
+            TaskOutcome::Delete { result }
+        }));
     }
 
     fn execute_pack(
@@ -1130,79 +1293,44 @@ impl App {
         password: Option<&str>,
         overwrite: bool,
     ) {
-        match pack_entries(sources, archive_path, password, overwrite) {
-            Ok(summary) => {
-                self.commander.active_panel_mut().clear_marks();
-                let _ = self.commander.refresh_both(None);
-                let enc = if password.is_some_and(|p| !p.is_empty()) {
-                    " [AES-256]"
-                } else {
-                    ""
-                };
-                self.set_status(
-                    format!(
-                        "Packed {} file(s){enc} ({}) -> {}",
-                        summary.files,
-                        format_size(summary.bytes),
-                        archive_path.display()
-                    ),
-                    StatusKind::Success,
-                );
+        let sources_owned = sources.to_vec();
+        let archive_owned = archive_path.to_path_buf();
+        let password_owned = password.map(str::to_string);
+        self.active_task = Some(BgTask::spawn("Packing archive...", move |progress| {
+            let result = pack_entries_with_progress(
+                &sources_owned,
+                &archive_owned,
+                password_owned.as_deref(),
+                overwrite,
+                &progress,
+            );
+            TaskOutcome::Pack {
+                sources: sources_owned,
+                archive_path: archive_owned,
+                password: password_owned,
+                overwrite,
+                result,
             }
-            Err(ArchiveError::AlreadyExists(_)) if !overwrite => {
-                self.dialog = Some(Dialog::ConfirmPackOverwrite {
-                    sources: sources.to_vec(),
-                    archive_path: archive_path.to_path_buf(),
-                    password: password.map(str::to_string),
-                });
-            }
-            Err(err) => {
-                let _ = self.commander.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        }));
     }
 
     fn execute_unpack(&mut self, archive_path: &Path, dest_dir: &Path, password: Option<&str>) {
-        match unpack_archive(archive_path, dest_dir, password) {
-            Ok(summary) => {
-                let _ = self.commander.refresh_both(None);
-                let vol_note = if summary.volumes > 1 {
-                    format!(" from {} volumes", summary.volumes)
-                } else {
-                    String::new()
-                };
-                self.set_status(
-                    format!(
-                        "Unpacked {} file(s){vol_note} ({}) -> {}",
-                        summary.files,
-                        format_size(summary.bytes),
-                        dest_dir.display()
-                    ),
-                    StatusKind::Success,
-                );
+        let archive_owned = archive_path.to_path_buf();
+        let dest_owned = dest_dir.to_path_buf();
+        let password_owned = password.map(str::to_string);
+        self.active_task = Some(BgTask::spawn("Unpacking archive...", move |progress| {
+            let result = unpack_archive_with_progress(
+                &archive_owned,
+                &dest_owned,
+                password_owned.as_deref(),
+                &progress,
+            );
+            TaskOutcome::Unpack {
+                archive_path: archive_owned,
+                dest_dir: dest_owned,
+                result,
             }
-            Err(ArchiveError::PasswordRequired) => {
-                self.dialog = Some(Dialog::UnpackPassword {
-                    archive_path: archive_path.to_path_buf(),
-                    dest_dir: dest_dir.to_path_buf(),
-                    password_input: InputBox::new(""),
-                    wrong_password: false,
-                });
-            }
-            Err(ArchiveError::WrongPassword) => {
-                self.dialog = Some(Dialog::UnpackPassword {
-                    archive_path: archive_path.to_path_buf(),
-                    dest_dir: dest_dir.to_path_buf(),
-                    password_input: InputBox::new(""),
-                    wrong_password: true,
-                });
-            }
-            Err(err) => {
-                let _ = self.commander.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        }));
     }
 }
 
@@ -1238,6 +1366,18 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
 mod tests {
     use super::*;
     use radimcmd_core::ViewMode;
+
+    fn wait_for_task(app: &mut App) {
+        let start = Instant::now();
+        while app.active_task.is_some() {
+            app.poll_task();
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "background task timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn input_box_handles_utf8_editing() {
@@ -1297,12 +1437,14 @@ mod tests {
         // F5 Copy to opposite panel -> Enter
         app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        wait_for_task(&mut app);
         assert!(right.join("docs").is_dir());
 
         // F8 Delete -> 'y'
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         assert!(matches!(app.dialog, Some(Dialog::ConfirmDelete { .. })));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        wait_for_task(&mut app);
         assert!(!left.join("docs").exists());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1376,6 +1518,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        wait_for_task(&mut app);
         assert!(right.join("secret.7z").is_file());
 
         // Switch to right panel, select secret.7z, press 'u' to unpack -> Enter
@@ -1390,6 +1533,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        wait_for_task(&mut app);
 
         // Should prompt for password automatically
         assert!(matches!(
@@ -1403,6 +1547,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        wait_for_task(&mut app);
         assert!(app.dialog.is_none());
         assert_eq!(
             std::fs::read_to_string(out.join("secret.txt")).unwrap(),

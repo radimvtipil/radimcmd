@@ -1,15 +1,17 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, Frame, Key, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
-    ViewportCommand,
+    self, Color32, Frame, Key, Margin, ProgressBar, RichText, ScrollArea, Sense, Stroke, TextEdit,
+    Vec2, ViewportCommand,
 };
 use radimcmd_core::{
-    ArchiveError, CommanderState, DEFAULT_VIEWER_MAX_BYTES, DriveLocation, EntryKind, FilePreview,
-    FsError, PackFormat, PanelSide, SortDirection, SortField, TextDocument, copy_entries,
-    create_dir, default_archive_path, delete_entries, detect_unpack_format,
-    find_transfer_conflicts, format_size, home_dir, list_drives, move_entries, pack_entries,
-    rename_entry, resolve_new_file_path, unpack_archive,
+    ArchiveError, ArchiveSummary, BgTask, CommanderState, DEFAULT_VIEWER_MAX_BYTES, DriveLocation,
+    EntryKind, FilePreview, FsError, PackFormat, PanelSide, SortDirection, SortField, TextDocument,
+    TransferSummary, copy_entries_with_progress, create_dir, default_archive_path,
+    delete_entries_with_progress, detect_unpack_format, find_transfer_conflicts, format_size,
+    home_dir, list_drives, move_entries_with_progress, pack_entries_with_progress, rename_entry,
+    resolve_new_file_path, unpack_archive_with_progress,
 };
 
 use crate::overlays::{EditorOutcome, GuiEditor, GuiViewer, ViewerOutcome};
@@ -103,6 +105,29 @@ enum Modal {
     Help,
 }
 
+enum TaskOutcome {
+    Transfer {
+        op: TransferOp,
+        dest: PathBuf,
+        result: Result<TransferSummary, FsError>,
+    },
+    Delete {
+        result: Result<usize, FsError>,
+    },
+    Pack {
+        sources: Vec<PathBuf>,
+        archive_path: PathBuf,
+        password: Option<String>,
+        overwrite: bool,
+        result: Result<ArchiveSummary, ArchiveError>,
+    },
+    Unpack {
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        result: Result<ArchiveSummary, ArchiveError>,
+    },
+}
+
 pub struct GuiApp {
     commander: CommanderState,
     theme: ThemeKind,
@@ -114,6 +139,7 @@ pub struct GuiApp {
     viewer: Option<GuiViewer>,
     editor: Option<GuiEditor>,
     modal: Option<Modal>,
+    active_task: Option<BgTask<TaskOutcome>>,
     status: Option<(String, StatusKind)>,
     focus_modal_input: bool,
     scroll_active_to_cursor: bool,
@@ -136,6 +162,7 @@ impl GuiApp {
             viewer: None,
             editor: None,
             modal: None,
+            active_task: None,
             status: Some((
                 "Ready — Tab switch panel | Space mark + folder size | F3 View | F4 Edit | Alt+F5 Pack | Alt+F9 Unpack"
                     .into(),
@@ -144,6 +171,149 @@ impl GuiApp {
             focus_modal_input: false,
             scroll_active_to_cursor: false,
         })
+    }
+
+    fn poll_task(&mut self) {
+        let Some(outcome) = self.active_task.as_ref().and_then(BgTask::try_finish) else {
+            return;
+        };
+        self.active_task = None;
+
+        match outcome {
+            TaskOutcome::Transfer { op, dest, result } => match result {
+                Ok(summary) => {
+                    self.commander.active_panel_mut().clear_marks();
+                    self.refresh_both(None);
+                    let size_note = if summary.bytes_copied > 0 {
+                        format!(" ({})", format_size(summary.bytes_copied))
+                    } else {
+                        String::new()
+                    };
+                    self.set_status(
+                        format!(
+                            "{} {} item(s){size_note} -> {}",
+                            op.past_tense(),
+                            summary.items_processed,
+                            dest.display()
+                        ),
+                        StatusKind::Success,
+                    );
+                }
+                Err(FsError::Cancelled) => {
+                    self.refresh_both(None);
+                    self.set_status(format!("{} cancelled", op.verb()), StatusKind::Info);
+                }
+                Err(err) => {
+                    self.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+            TaskOutcome::Delete { result } => match result {
+                Ok(count) => {
+                    self.commander.active_panel_mut().clear_marks();
+                    self.refresh_both(None);
+                    self.set_status(format!("Deleted {count} item(s)"), StatusKind::Success);
+                }
+                Err(FsError::Cancelled) => {
+                    self.refresh_both(None);
+                    self.set_status("Delete cancelled", StatusKind::Info);
+                }
+                Err(err) => {
+                    self.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+            TaskOutcome::Pack {
+                sources,
+                archive_path,
+                password,
+                overwrite,
+                result,
+            } => match result {
+                Ok(summary) => {
+                    self.commander.active_panel_mut().clear_marks();
+                    self.refresh_both(None);
+                    let enc = if password.as_deref().is_some_and(|p| !p.is_empty()) {
+                        " [AES-256]"
+                    } else {
+                        ""
+                    };
+                    self.set_status(
+                        format!(
+                            "Packed {} file(s){enc} ({}) -> {}",
+                            summary.files,
+                            format_size(summary.bytes),
+                            archive_path.display()
+                        ),
+                        StatusKind::Success,
+                    );
+                }
+                Err(ArchiveError::AlreadyExists(_)) if !overwrite => {
+                    self.modal = Some(Modal::ConfirmPackOverwrite {
+                        sources,
+                        archive_path,
+                        password,
+                    });
+                }
+                Err(ArchiveError::Cancelled) => {
+                    self.refresh_both(None);
+                    self.set_status("Pack cancelled", StatusKind::Info);
+                }
+                Err(err) => {
+                    self.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+            TaskOutcome::Unpack {
+                archive_path,
+                dest_dir,
+                result,
+            } => match result {
+                Ok(summary) => {
+                    self.refresh_both(None);
+                    let vol_note = if summary.volumes > 1 {
+                        format!(" from {} volumes", summary.volumes)
+                    } else {
+                        String::new()
+                    };
+                    self.set_status(
+                        format!(
+                            "Unpacked {} file(s){vol_note} ({}) -> {}",
+                            summary.files,
+                            format_size(summary.bytes),
+                            dest_dir.display()
+                        ),
+                        StatusKind::Success,
+                    );
+                }
+                Err(ArchiveError::PasswordRequired) => {
+                    self.modal = Some(Modal::UnpackPassword {
+                        archive_path,
+                        dest_dir,
+                        password: String::new(),
+                        wrong_password: false,
+                    });
+                    self.focus_modal_input = true;
+                }
+                Err(ArchiveError::WrongPassword) => {
+                    self.modal = Some(Modal::UnpackPassword {
+                        archive_path,
+                        dest_dir,
+                        password: String::new(),
+                        wrong_password: true,
+                    });
+                    self.focus_modal_input = true;
+                }
+                Err(ArchiveError::Cancelled) => {
+                    self.refresh_both(None);
+                    self.set_status("Unpack cancelled", StatusKind::Info);
+                }
+                Err(err) => {
+                    self.refresh_both(None);
+                    self.set_status(err.to_string(), StatusKind::Error);
+                }
+            },
+        }
     }
 
     fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -341,34 +511,32 @@ impl GuiApp {
         dest: &Path,
         overwrite: bool,
     ) {
-        let res = match op {
-            TransferOp::Copy => copy_entries(sources, dest, overwrite),
-            TransferOp::Move => move_entries(sources, dest, overwrite),
-        };
-        match res {
-            Ok(summary) => {
-                self.commander.active_panel_mut().clear_marks();
-                self.refresh_both(None);
-                let size_note = if summary.bytes_copied > 0 {
-                    format!(" ({})", format_size(summary.bytes_copied))
-                } else {
-                    String::new()
-                };
-                self.set_status(
-                    format!(
-                        "{} {} item(s){size_note} -> {}",
-                        op.past_tense(),
-                        summary.items_processed,
-                        dest.display()
-                    ),
-                    StatusKind::Success,
-                );
+        let sources_owned = sources.to_vec();
+        let dest_owned = dest.to_path_buf();
+        let title = format!("{}ing...", op.verb().trim_end_matches('e'));
+        self.active_task = Some(BgTask::spawn(title, move |progress| {
+            let result = match op {
+                TransferOp::Copy => {
+                    copy_entries_with_progress(&sources_owned, &dest_owned, overwrite, &progress)
+                }
+                TransferOp::Move => {
+                    move_entries_with_progress(&sources_owned, &dest_owned, overwrite, &progress)
+                }
+            };
+            TaskOutcome::Transfer {
+                op,
+                dest: dest_owned,
+                result,
             }
-            Err(err) => {
-                self.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        }));
+    }
+
+    fn execute_delete(&mut self, targets: &[PathBuf]) {
+        let targets_owned = targets.to_vec();
+        self.active_task = Some(BgTask::spawn("Deleting...", move |progress| {
+            let result = delete_entries_with_progress(&targets_owned, &progress);
+            TaskOutcome::Delete { result }
+        }));
     }
 
     fn execute_pack(
@@ -378,85 +546,52 @@ impl GuiApp {
         password: Option<&str>,
         overwrite: bool,
     ) {
-        match pack_entries(sources, archive_path, password, overwrite) {
-            Ok(summary) => {
-                self.commander.active_panel_mut().clear_marks();
-                self.refresh_both(None);
-                let enc = if password.is_some_and(|p| !p.is_empty()) {
-                    " [AES-256]"
-                } else {
-                    ""
-                };
-                self.set_status(
-                    format!(
-                        "Packed {} file(s){enc} ({}) -> {}",
-                        summary.files,
-                        format_size(summary.bytes),
-                        archive_path.display()
-                    ),
-                    StatusKind::Success,
-                );
+        let sources_owned = sources.to_vec();
+        let archive_owned = archive_path.to_path_buf();
+        let password_owned = password.map(str::to_string);
+        self.active_task = Some(BgTask::spawn("Packing archive...", move |progress| {
+            let result = pack_entries_with_progress(
+                &sources_owned,
+                &archive_owned,
+                password_owned.as_deref(),
+                overwrite,
+                &progress,
+            );
+            TaskOutcome::Pack {
+                sources: sources_owned,
+                archive_path: archive_owned,
+                password: password_owned,
+                overwrite,
+                result,
             }
-            Err(ArchiveError::AlreadyExists(_)) if !overwrite => {
-                self.modal = Some(Modal::ConfirmPackOverwrite {
-                    sources: sources.to_vec(),
-                    archive_path: archive_path.to_path_buf(),
-                    password: password.map(str::to_string),
-                });
-            }
-            Err(err) => {
-                self.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        }));
     }
 
     fn execute_unpack(&mut self, archive_path: &Path, dest_dir: &Path, password: Option<&str>) {
-        match unpack_archive(archive_path, dest_dir, password) {
-            Ok(summary) => {
-                self.refresh_both(None);
-                let vol_note = if summary.volumes > 1 {
-                    format!(" from {} volumes", summary.volumes)
-                } else {
-                    String::new()
-                };
-                self.set_status(
-                    format!(
-                        "Unpacked {} file(s){vol_note} ({}) -> {}",
-                        summary.files,
-                        format_size(summary.bytes),
-                        dest_dir.display()
-                    ),
-                    StatusKind::Success,
-                );
+        let archive_owned = archive_path.to_path_buf();
+        let dest_owned = dest_dir.to_path_buf();
+        let password_owned = password.map(str::to_string);
+        self.active_task = Some(BgTask::spawn("Unpacking archive...", move |progress| {
+            let result = unpack_archive_with_progress(
+                &archive_owned,
+                &dest_owned,
+                password_owned.as_deref(),
+                &progress,
+            );
+            TaskOutcome::Unpack {
+                archive_path: archive_owned,
+                dest_dir: dest_owned,
+                result,
             }
-            Err(ArchiveError::PasswordRequired) => {
-                self.modal = Some(Modal::UnpackPassword {
-                    archive_path: archive_path.to_path_buf(),
-                    dest_dir: dest_dir.to_path_buf(),
-                    password: String::new(),
-                    wrong_password: false,
-                });
-                self.focus_modal_input = true;
-            }
-            Err(ArchiveError::WrongPassword) => {
-                self.modal = Some(Modal::UnpackPassword {
-                    archive_path: archive_path.to_path_buf(),
-                    dest_dir: dest_dir.to_path_buf(),
-                    password: String::new(),
-                    wrong_password: true,
-                });
-                self.focus_modal_input = true;
-            }
-            Err(err) => {
-                self.refresh_both(None);
-                self.set_status(err.to_string(), StatusKind::Error);
-            }
-        }
+        }));
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.viewer.is_some() || self.editor.is_some() || self.modal.is_some() {
+        if self.active_task.is_some()
+            || self.viewer.is_some()
+            || self.editor.is_some()
+            || self.modal.is_some()
+        {
             return;
         }
         if ctx.egui_wants_keyboard_input() {
@@ -1559,17 +1694,7 @@ impl GuiApp {
 
                 if confirm {
                     keep_open = false;
-                    match delete_entries(targets) {
-                        Ok(count) => {
-                            self.commander.active_panel_mut().clear_marks();
-                            self.refresh_both(None);
-                            self.set_status(format!("Deleted {count} item(s)"), StatusKind::Success);
-                        }
-                        Err(err) => {
-                            self.refresh_both(None);
-                            self.set_status(err.to_string(), StatusKind::Error);
-                        }
-                    }
+                    self.execute_delete(targets);
                 }
             }
 
@@ -1835,11 +1960,112 @@ impl GuiApp {
             self.modal = Some(modal);
         }
     }
+    fn render_progress_window(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(task) = &self.active_task else {
+            return;
+        };
+
+        ctx.request_repaint_after(Duration::from_millis(33));
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            task.cancel();
+        }
+
+        let snap = task.snapshot();
+        let mut cancel_clicked = false;
+
+        egui::Window::new(&snap.title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([440.0, 120.0])
+            .show(ctx, |ui| {
+                let item_label = if snap.current_item.is_empty() {
+                    "Preparing...".to_string()
+                } else {
+                    snap.current_item.clone()
+                };
+                ui.label(
+                    RichText::new(item_label)
+                        .monospace()
+                        .color(palette.fg_text),
+                );
+                ui.add_space(6.0);
+
+                if let Some(frac) = snap.fraction() {
+                    ui.add(
+                        ProgressBar::new(frac)
+                            .show_percentage()
+                            .animate(true)
+                            .desired_width(420.0),
+                    );
+                } else {
+                    // Animated indeterminate progress bar when total size is unknown
+                    let t = (snap.started_at.elapsed().as_secs_f32() * 0.7) % 1.0;
+                    ui.add(
+                        ProgressBar::new(t)
+                            .text("Working...")
+                            .animate(true)
+                            .desired_width(420.0),
+                    );
+                }
+
+                ui.add_space(6.0);
+
+                let mut parts = Vec::new();
+                if snap.bytes_total > 0 {
+                    parts.push(format!(
+                        "{} / {}",
+                        format_size(snap.bytes_done),
+                        format_size(snap.bytes_total)
+                    ));
+                } else if snap.bytes_done > 0 {
+                    parts.push(format_size(snap.bytes_done));
+                }
+                if snap.items_total > 0 {
+                    parts.push(format!("{} / {} items", snap.items_done, snap.items_total));
+                }
+                let speed = snap.bytes_per_sec();
+                if speed > 0 {
+                    parts.push(format!("{}/s", format_size(speed)));
+                }
+                ui.label(
+                    RichText::new(parts.join("   |   "))
+                        .color(palette.fg_dim)
+                        .small(),
+                );
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let btn_label = if snap.cancelling {
+                        "Cancelling..."
+                    } else {
+                        "Cancel (Esc)"
+                    };
+                    if ui
+                        .add_enabled(
+                            !snap.cancelling,
+                            egui::Button::new(RichText::new(btn_label).color(palette.error)),
+                        )
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if cancel_clicked {
+            task.cancel();
+        }
+    }
 }
 
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let palette = self.theme.palette();
+
+        // Poll background operation completion on every frame
+        self.poll_task();
 
         // Handle global shortcuts for dual-pane mode
         self.handle_shortcuts(ui.ctx());
@@ -1904,8 +2130,12 @@ impl eframe::App for GuiApp {
                 });
             });
 
-        // Active modal dialog (if any)
-        self.render_modal(ui.ctx(), &palette);
+        // Active progress window or modal dialog (if any)
+        if self.active_task.is_some() {
+            self.render_progress_window(ui.ctx(), &palette);
+        } else {
+            self.render_modal(ui.ctx(), &palette);
+        }
     }
 }
 
